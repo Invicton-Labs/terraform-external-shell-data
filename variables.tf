@@ -1,146 +1,126 @@
+# An arbitrary dependency value can contain references nested inside maps,
+# lists or objects. The command never receives the dependency itself.
 variable "dynamic_depends_on" {
-  description = "This input variable has the same function as the `depends_on` built-in variable, but has no restrictions on what kind of content it can contain."
+  description = "Like Terraform's `depends_on`, this lets you specify dependencies for the command, but it accepts a value of any type. If the value is unknown during planning, Terraform waits until it is known before running the command."
   type        = any
   default     = null
 }
-locals {
-  var_dynamic_depends_on = var.dynamic_depends_on
-}
 
 variable "command_unix" {
-  description = "The command to run on creation when the module is used on a Unix machine. If not specified, will default to be the same as the `command_windows` variable."
+  description = "The command to run on Unix-based systems, including Linux and macOS, using `unix_interpreter`. If omitted, the module runs `command_windows` instead. If neither command is specified, the module runs a command that does nothing."
   type        = string
   default     = null
 }
 
 variable "command_windows" {
-  description = "The command to run on creation when the module is used on a Windows machine. If not specified, will default to be the same as the `command_unix` variable."
+  description = "The command to run in Windows PowerShell on Windows systems. If omitted, the module runs `command_unix` instead. If neither command is specified, the module runs a command that does nothing."
   type        = string
   default     = null
 }
 
+# Both maps use the same portable identifier rules. In addition to being valid
+# shell names, keys must be safe to send unescaped in the Unix request. Values
+# are encoded separately and may contain whitespace or delimiter characters.
 variable "environment" {
-  description = "Map of environment variables to pass to the command."
+  description = "Map of environment variables to pass to the command. These values override variables of the same name inherited from Terraform's environment. Names must be unique ignoring case on Windows and are case-sensitive on Unix. Use `environment_sensitive` for sensitive values."
   type        = map(string)
   default     = {}
+  nullable    = false
   validation {
-    // Ensure that none of the variable names violate the env var naming rules
-    condition = var.environment == null ? true : length([
-      for k in keys(var.environment) :
-      true
-      if length(regexall("^[a-zA-Z_]+[a-zA-Z0-9_]*$", k)) == 0
-    ]) == 0
-    error_message = "Environment variable names must consist solely of letters, digits, and underscores, and may not start with a digit."
+    condition     = alltrue([for k, v in var.environment : can(regex("^[a-zA-Z_][a-zA-Z0-9_]*$", k)) && v != null])
+    error_message = "Environment names must start with a letter or underscore and contain only letters, digits and underscores. Values cannot be null."
   }
-}
-locals {
-  var_environment = var.environment != null ? var.environment : {}
 }
 
 variable "environment_sensitive" {
-  description = "Map of sensitive environment variables to pass to the command. If any of these values are detected in the `stdout` or `stderr` outputs, they will be marked as sensitive. These keys/values will be merged with the `environment` input variable (this overwrites those values with the same key)."
+  description = "Map of sensitive environment variables to pass to the command. These values override entries with the same key in `environment`. Windows compares names without regard to case and rejects duplicates within this map. Terraform checks `stdout` and `stderr` separately and marks an output sensitive if it contains a nonempty literal value from this map, with or without its trailing newlines. Sensitive values may still be stored in Terraform state."
   type        = map(string)
   default     = {}
+  nullable    = false
+  sensitive   = true
   validation {
-    // Ensure that none of the variable names violate the env var naming rules
-    condition = var.environment_sensitive == null ? true : length([
-      for k in keys(var.environment_sensitive) :
-      true
-      if length(regexall("^[a-zA-Z_]+[a-zA-Z0-9_]*$", k)) == 0
-    ]) == 0
-    error_message = "Environment variable names must consist solely of letters, digits, and underscores, and may not start with a digit."
+    condition     = alltrue([for k, v in var.environment_sensitive : can(regex("^[a-zA-Z_][a-zA-Z0-9_]*$", k)) && v != null])
+    error_message = "Sensitive environment names must start with a letter or underscore and contain only letters, digits and underscores. Values cannot be null."
   }
-}
-locals {
-  var_environment_sensitive = var.environment_sensitive != null ? var.environment_sensitive : {}
 }
 
 variable "working_dir" {
-  description = "The working directory where command will be executed. Defaults to this module's install directory (usually somewhere in the `.terraform` directory)."
+  description = "The working directory in which to execute the command. If omitted, the command inherits Terraform's working directory. Set this to `path.module` to run the command in the directory of the calling module."
   type        = string
   default     = null
 }
-locals {
-  var_working_dir = var.working_dir
-}
 
+# Callers can forward optional settings as null. For inputs with a concrete
+# default, nullable = false gives those callers the same behavior as omission.
 variable "fail_on_nonzero_exit_code" {
-  description = "Whether a Terraform error should be thrown if the command exits with a non-zero exit code. If true, nothing will be returned from this module and Terraform will fail the plan/apply. If false, the error message will be returned in `stderr` and the error code will be returned in `exit_code`."
+  description = "Whether a non-zero exit code should cause Terraform to fail the plan or apply. If `true` (the default), the module fails instead of returning the command's outputs. If `false`, the module returns the status in `exit_code` and any error output in `stderr`, unless `fail_on_stderr` also causes a failure."
   type        = bool
   default     = true
-}
-locals {
-  var_fail_on_nonzero_exit_code = var.fail_on_nonzero_exit_code != null ? var.fail_on_nonzero_exit_code : true
+  nullable    = false
 }
 
 variable "fail_on_stderr" {
-  description = "Whether a Terraform error should be thrown if the command outputs anything to stderr. If true, nothing will be returned from this module and Terraform will fail the plan/apply. If false, the error message will be returned in `stderr` and the exit code will be returned in `exit_code`."
+  description = "Whether Terraform should fail the plan or apply if `stderr` is nonempty after removing carriage returns and trailing newlines. If `true`, this applies even when the command exits successfully or `fail_on_timeout` is `false`. If `false` (the default), the module returns `stderr` and `exit_code` unless another failure setting applies."
   type        = bool
   default     = false
-}
-locals {
-  var_fail_on_stderr = var.fail_on_stderr != null ? var.fail_on_stderr : false
+  nullable    = false
 }
 
 variable "force_wait_for_apply" {
-  description = "Whether to force this module to wait for apply-time to execute the shell command. Otherwise, it will run during plan-time if possible (i.e. if all inputs are known during plan time)."
+  description = "Whether to force the module to wait until apply to run the shell command. If `false` (the default), Terraform runs the command during planning when all required inputs and dependencies are known. Otherwise, it waits until apply."
   type        = bool
   default     = false
-}
-locals {
-  var_force_wait_for_apply = var.force_wait_for_apply != null ? var.force_wait_for_apply : false
+  nullable    = false
 }
 
+# Accept only durations that all timeout backends can express in whole seconds.
+# Unlike the boolean flags, null here is meaningful: no deadline was requested.
 variable "timeout" {
-  description = "The maximum number of seconds to allow the shell command to execute for  If it exceeds this timeout, it will be killed and will fail. Leave as the default (`null`) or set as 0 for no timeout."
+  description = "The maximum number of whole seconds to allow the shell command to run. If the command times out, the module stops it and `fail_on_timeout` determines whether Terraform fails. Leave this as `null` (the default) or set it to `0` to run without a timeout."
   type        = number
   default     = null
   validation {
-    condition     = var.timeout == null ? true : var.timeout >= 0
-    error_message = "The `timeout` input variable, if provided, must be greater than or equal to 0."
+    condition     = var.timeout == null ? true : var.timeout >= 0 && floor(var.timeout) == var.timeout
+    error_message = "Timeout must be a nonnegative whole number of seconds."
   }
-}
-locals {
-  var_timeout = var.timeout == 0 ? null : var.timeout
 }
 
 variable "fail_on_timeout" {
-  description = "Whether a Terraform error should be thrown if the command times out. If true, nothing will be returned from this module and Terraform will fail the plan/apply. If false, any `stdout` and `stderr` output that was produced before timing out will be returned in their respective outputs, and the `exit_code` output will be `null`."
+  description = "Whether Terraform should fail the plan or apply if the command times out. If `true` (the default), the module fails instead of returning the command's outputs. If `false`, the module returns the text captured before the timeout in `stdout` and `stderr`, omitting any incomplete final UTF-8 character, sets `timed_out` to `true`, and returns `null` for `exit_code`. The `fail_on_stderr` setting still applies."
   type        = bool
   default     = true
-}
-locals {
-  var_fail_on_timeout = var.fail_on_timeout != null ? var.fail_on_timeout : true
+  nullable    = false
 }
 
 variable "unix_interpreter" {
-  description = "The interpreter to use when running commands on a Unix-based system. This is primarily used for testing, and should usually be left to the default value."
+  description = "The POSIX-compatible shell to use for both the module's wrapper and the command on Unix-based systems. This is primarily useful for testing different shells and should normally be left at its default of `/bin/sh`."
   type        = string
   default     = "/bin/sh"
-}
-locals {
-  var_unix_interpreter = var.unix_interpreter != null ? var.unix_interpreter : "/bin/sh"
+  nullable    = false
 }
 
-variable "execution_id" {
-  description = "A unique ID for the shell execution. USED FOR DEVELOPMENT ONLY and will default to a UUID."
+# A blank path could resolve to the current directory. Require an explicit
+# destination for diagnostics, and a separate opt-in for retaining raw streams.
+variable "debug_dir" {
+  description = "Directory in which to save debugging information. Each execution creates a unique subdirectory containing a log of its progress, timing, and exit or timeout status. Relative paths are resolved from Terraform's root module, not `working_dir`. Leave this as `null` (the default) to prevent the module from writing files."
   type        = string
   default     = null
   validation {
-    // Ensure that if an execution ID is provided, it matches the regex
-    condition     = var.execution_id == null ? true : length(regexall("^[a-zA-Z0-9_. -]+$", trimspace(var.execution_id))) > 0
-    error_message = "The `execution_id` input variable, if provided, must consist solely of letters, digits, hyphens, underscores, and spaces, and may not consist entirely of whitespace."
+    condition     = var.debug_dir == null ? true : trimspace(var.debug_dir) != ""
+    error_message = "The debug directory cannot be blank."
   }
 }
-locals {
-  var_execution_id = var.execution_id
+
+variable "debug_raw_output" {
+  description = "Whether to save `stdout` and `stderr` as separate files in the execution's debug directory, before removing carriage returns or trailing newlines. This requires `debug_dir` and defaults to `false`. The files may contain sensitive values even when Terraform hides them in console output."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "suppress_console" {
-  description = "Whether to suppress the Terraform console output (including plan content and shell execution status messages) for this module. If enabled, much of the content will be hidden by marking it as \"sensitive\"."
+  description = "Whether to hide the command and environment sent to the external data source from Terraform's plan and console output by marking the query as sensitive. Defaults to `true`. If `false`, the query is still marked sensitive when `environment_sensitive` is nonempty. This setting does not suppress execution status messages or prevent Terraform from storing the query in state."
   type        = bool
   default     = true
-}
-locals {
-  var_suppress_console = var.suppress_console != null ? var.suppress_console : false
+  nullable    = false
 }

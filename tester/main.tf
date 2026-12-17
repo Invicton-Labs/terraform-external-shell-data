@@ -1,13 +1,16 @@
 locals {
+  # Key module instances by fixture name so a failed assertion identifies the
+  # input file directly. fileset returns paths relative to the tests directory.
   test_file_path = "${path.module}/../tests/"
-  // The ternary within the fileset just forces TF to wait for the delete_existing_files module before going any further
-  test_files = fileset(local.test_file_path, "${local.test_file_path}**.json")
-  platform   = dirname("/") == "\\" ? "windows" : "unix"
+  test_files     = fileset(local.test_file_path, "*.json")
+  platform       = dirname("/") == "\\" ? "windows" : "unix"
   tests = {
     for test_file in local.test_files :
-    replace(replace(trimsuffix(trimprefix(test_file, local.test_file_path), ".json"), "\\", "/"), "/", "_") => jsondecode(file("${local.test_file_path}${test_file}"))
+    trimsuffix(test_file, ".json") => jsondecode(file("${local.test_file_path}${test_file}"))
   }
 
+  # Preserve the distinction between a missing expectation (do not check it)
+  # and an explicit null (the expected exit code for a timeout).
   tests_fields = {
     for name, config in local.tests :
     name => keys(config)
@@ -15,6 +18,8 @@ locals {
 
   expected_output_fields = ["expected_stdout", "expected_stderr", "expected_exit_code", "expected_stdout_sensitive", "expected_stderr_sensitive"]
 
+  # Check the fixture schema before filtering by OS. A misspelled input would
+  # otherwise silently fall back to its default in the module call below.
   tests_invalid_fields = {
     for name, keys in local.tests_fields :
     name => [
@@ -52,6 +57,8 @@ locals {
 
   missing_expected_output_err_msg = length(local.tests_without_expected_output) > 0 ? "The following tests are missing an expected output field (each test must have one of: ${join(", ", local.expected_output_fields)}): ${join(", ", local.tests_without_expected_output)}" : null
 
+  # A missing platforms list makes a fixture portable. Platform-specific
+  # scripts opt out of the other runner by naming only their supported OS.
   tests_to_run = {
     for name, config in local.tests :
     name => config
@@ -59,23 +66,11 @@ locals {
   }
 }
 
-module "assert_test_fields_valid" {
-  source        = "Invicton-Labs/assertion/null"
-  version       = "~>0.2.3"
-  condition     = local.invalid_fields_err_msg == null
-  error_message = local.invalid_fields_err_msg
-}
-
-module "assert_expected_output_fields" {
-  source        = "Invicton-Labs/assertion/null"
-  version       = "~>0.2.3"
-  condition     = local.missing_expected_output_err_msg == null
-  error_message = local.missing_expected_output_err_msg
-}
-
+# Each fixture gets an independent external data source. Pass null for omitted
+# options rather than copying defaults here; the module should supply them.
 module "tests" {
   source                    = "../"
-  for_each                  = module.assert_test_fields_valid.checked && module.assert_expected_output_fields.checked ? local.tests_to_run : null
+  for_each                  = local.tests_to_run
   command_unix              = lookup(each.value, "command_unix", null)
   command_windows           = lookup(each.value, "command_windows", null)
   environment               = lookup(each.value, "environment", null)
@@ -87,39 +82,36 @@ module "tests" {
   fail_on_timeout           = lookup(each.value, "fail_on_timeout", null)
   suppress_console          = lookup(each.value, "suppress_console", null)
   unix_interpreter          = var.unix_interpreter
-  //force_wait_for_apply      = true
-  //execution_id              = each.key
 }
 
 locals {
-  tf_version_supports_nonsensitive = can(nonsensitive(sensitive("hello world")))
-
+  # Each check contributes either an empty list or a diagnostic. Flattening
+  # lets one run report all mismatches, including both text and sensitivity.
   incorrect_outputs = {
     for name, config in local.tests_to_run :
     name => flatten([
       contains(local.tests_fields[name], "expected_stdout") ? config.expected_stdout != module.tests[name].stdout ? ["Incorrect value for stdout: expected \"${config.expected_stdout}\", got \"${module.tests[name].stdout}\""] : [] : [],
       contains(local.tests_fields[name], "expected_stderr") ? config.expected_stderr != module.tests[name].stderr ? ["Incorrect value for stderr: expected \"${config.expected_stderr}\", got \"${module.tests[name].stderr}\""] : [] : [],
       contains(local.tests_fields[name], "expected_exit_code") ? config.expected_exit_code != module.tests[name].exit_code ? ["Incorrect value for exit code: expected \"${config.expected_exit_code == null ? "null" : config.expected_exit_code}\", got \"${module.tests[name].exit_code == null ? "null" : module.tests[name].exit_code}\""] : [] : [],
-      local.tf_version_supports_nonsensitive ? [
+      [
         contains(local.tests_fields[name], "expected_stdout_sensitive") ? (
           config.expected_stdout_sensitive ? (
-            // If we expect it to be sensitive, make sure we can nonsensitive it
-            !can(nonsensitive(module.tests[name].stdout)) ? ["Incorrect sensitivity for stdout: expected a sensitive value, but received a non-sensitive value."] : []
+            !issensitive(module.tests[name].stdout) ? ["Incorrect sensitivity for stdout: expected a sensitive value, but received a non-sensitive value."] : []
             ) : (
-            // If we expect it to be nonsensitive, make sure we can NOT nonsensitive it
-            can(nonsensitive(module.tests[name].stdout)) ? ["Incorrect sensitivity for stdout: expected a non-sensitive value, but received a sensitive value."] : []
+            issensitive(module.tests[name].stdout) ? ["Incorrect sensitivity for stdout: expected a non-sensitive value, but received a sensitive value."] : []
           )
         ) : [],
         contains(local.tests_fields[name], "expected_stderr_sensitive") ? (
           config.expected_stderr_sensitive ? (
-            // If we expect it to be sensitive, make sure we can nonsensitive it
-            !can(nonsensitive(module.tests[name].stderr)) ? ["Incorrect sensitivity for stderr: expected a sensitive value, but received a non-sensitive value."] : []
+            !issensitive(module.tests[name].stderr) ? ["Incorrect sensitivity for stderr: expected a sensitive value, but received a non-sensitive value."] : []
             ) : (
-            // If we expect it to be nonsensitive, make sure we can NOT nonsensitive it
-            can(nonsensitive(module.tests[name].stderr)) ? ["Incorrect sensitivity for stderr: expected a non-sensitive value, but received a sensitive value."] : []
+            issensitive(module.tests[name].stderr) ? ["Incorrect sensitivity for stderr: expected a non-sensitive value, but received a sensitive value."] : []
           )
         ) : [],
-      ] : []
+      ],
+      # Only an explicitly null expectation denotes a timeout. A fixture
+      # testing text alone must still complete before its deadline.
+      module.tests[name].timed_out != (try(config.expected_exit_code, 0) == null) ? ["Incorrect timeout status."] : []
     ])
   }
 
@@ -132,9 +124,23 @@ locals {
   incorrect_output_err_msg = length(local.incorrect_output_err_msgs) > 0 ? "At least one test has outputs that do not match the expected values.\n${join("\n\n", [for k, v in local.incorrect_output_err_msgs : "${k}:\n${v}"])}" : null
 }
 
-module "assert_expected_output" {
-  source        = "Invicton-Labs/assertion/null"
-  version       = "~>0.2.3"
-  condition     = local.incorrect_output_err_msg == null
-  error_message = try(nonsensitive(local.incorrect_output_err_msg), local.incorrect_output_err_msg)
+# An empty fileset or OS filter would otherwise make every assertion pass
+# vacuously. Publish the exact names so CI also shows what actually ran.
+output "tested_fixtures" {
+  description = "Names of all fixtures checked on this platform."
+  value       = keys(local.tests_to_run)
+  precondition {
+    condition     = length(local.tests_to_run) > 0
+    error_message = "No test fixtures were discovered for this platform."
+  }
+  precondition {
+    condition     = local.invalid_fields_err_msg == null && local.missing_expected_output_err_msg == null
+    error_message = join("\n", compact([local.invalid_fields_err_msg, local.missing_expected_output_err_msg]))
+  }
+  precondition {
+    condition = local.incorrect_output_err_msg == null
+    # Only synthetic fixture data belongs in this harness: a mismatch may
+    # remove sensitivity from the diagnostic to display the actual value.
+    error_message = coalesce(try(nonsensitive(local.incorrect_output_err_msg), local.incorrect_output_err_msg), "Fixture failed.")
+  }
 }

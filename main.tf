@@ -1,109 +1,152 @@
 locals {
-  is_windows = dirname("/") == "\\"
-
-  // If `force_wait_for_apply` is set to `true`, this will not return a value
-  // until the apply step, thereby forcing the external data to wait for the apply step
-  wait_for_apply = "${local.var_force_wait_for_apply ? uuid() : ""}${jsonencode(local.var_dynamic_depends_on) == "" ? "" : ""}"
-
-  # These are commands that have no effect
+  # dirname uses the path conventions of the machine running Terraform.
+  # Select the runner for that machine, not the platform being provisioned.
+  is_windows           = dirname("/") == "\\"
   null_command_unix    = ":"
-  null_command_windows = "% ':'"
+  null_command_windows = "$null"
 
-  // If command_unix is specified, use it. Otherwise, if command_windows is specified, use it. Otherwise, use a command that does nothing
-  command_unix = replace(replace(chomp(var.command_unix != null ? var.command_unix : (var.command_windows != null ? var.command_windows : local.null_command_unix)), "\r", ""), "\r\n", "\n")
-  // If command_windows is specified, use it. Otherwise, if command_unix is specified, use it. Otherwise, use a command that does nothing
-  command_windows = replace(replace(chomp(var.command_windows != null ? var.command_windows : (var.command_unix != null ? var.command_unix : local.null_command_windows)), "\r", ""), "\r\n", "\n")
+  # Resolve both commands because both are exposed as outputs. Prefer the
+  # platform-specific input, fall back to the other one, then use a no-op.
+  # Test for null explicitly: an empty command is not a request for fallback.
+  command_unix    = replace(chomp(var.command_unix != null ? var.command_unix : (var.command_windows != null ? var.command_windows : local.null_command_unix)), "\r", "")
+  command_windows = replace(chomp(var.command_windows != null ? var.command_windows : (var.command_unix != null ? var.command_unix : local.null_command_windows)), "\r", "")
 
-  // Select the command based on the operating system
-  // Add the appropriate command to exit with the last exit code
-  command = local.is_windows ? local.command_windows : local.command_unix
-  // The directory where temporary files should be stored
-  temporary_dir = abspath("${path.module}/tmpfiles")
+  # Normalize carriage returns but preserve trailing newlines in environment
+  # values. Keep the maps separate for outputs; merge only for the child.
+  environment = { for k, v in var.environment : k => replace(v, "\r", "") }
+  environment_sensitive = {
+    for k, v in var.environment_sensitive : k => replace(v, "\r", "")
+  }
+  # PowerShell 5.1 cannot deserialize JSON properties differing only in case.
+  # Compare Windows names before serialization, preserving the original spelling
+  # in the public mirrors. Unix names remain case-sensitive.
+  windows_names           = [for name in keys(local.environment) : upper(name)]
+  windows_sensitive_names = [for name in keys(local.environment_sensitive) : upper(name)]
+  overridden_environment = merge({
+    for name, value in local.environment : name => value
+    if !local.is_windows || !contains(local.windows_sensitive_names, upper(name))
+  }, local.environment_sensitive)
+  # Expose one public representation of "unlimited". The wire format below
+  # uses "0" since the external provider requires string values.
+  timeout = var.timeout == 0 ? null : var.timeout
+  # Resolve relative debug paths here, before the provider changes working_dir.
+  debug_dir = var.debug_dir == null ? null : abspath(var.debug_dir)
 
-  // Remove any carriage returns from the env vars
-  env_vars = {
-    for k, v in merge(local.var_environment, local.var_environment_sensitive) :
-    k => replace(replace(v, "\r", ""), "\r\n", "\n")
+  # Terraform combines sensitivity marks from both branches of a conditional.
+  # Index a tuple instead so only the selected value carries its marks.
+  # Only the presence of overrides is public, not their names or values.
+  has_secrets = nonsensitive(length(var.environment_sensitive) > 0)
+  child_env   = [local.environment, local.overridden_environment][local.has_secrets ? 1 : 0]
+
+  # Both runners receive the selected command and execution settings on stdin.
+  # Base64 protects the transport from quoting and encoding differences; it
+  # provides no secrecy. Failure policy stays here, outside the child process.
+  request = {
+    command          = base64encode(local.is_windows ? local.command_windows : local.command_unix)
+    timeout          = tostring(coalesce(local.timeout, 0))
+    debug_dir        = local.debug_dir == null ? "" : base64encode(local.debug_dir)
+    debug_raw_output = tostring(var.debug_raw_output)
   }
 
-  // Generate the environment variable file
-  env_file_content = join(";", [
-    for k, v in local.env_vars :
-    "${base64encode(k)}:${base64encode(v)}"
-  ])
+  # PowerShell can decode JSON natively, including a nested environment map.
+  query_windows = merge(local.request, { environment = base64encode(jsonencode(local.child_env)) })
 
-  is_debug     = local.var_execution_id != null
-  execution_id = local.var_execution_id != null ? local.var_execution_id : " "
-
-  query_windows = {
-    // If it's Windows, use the query parameter normally since PowerShell can natively handle JSON decoding
-    execution_id    = base64encode(local.execution_id)
-    directory       = base64encode(local.temporary_dir)
-    environment     = base64encode(local.env_file_content)
-    timeout         = base64encode(local.var_timeout == null ? 0 : local.var_timeout)
-    exit_on_nonzero = base64encode(local.var_fail_on_nonzero_exit_code ? "true" : "false")
-    exit_on_stderr  = base64encode(local.var_fail_on_stderr ? "true" : "false")
-    exit_on_timeout = base64encode(local.var_fail_on_timeout ? "true" : "false")
-    debug           = base64encode(local.is_debug ? "true" : "false")
-    command         = base64encode(local.command)
-  }
-
+  # Keep this field order in sync with run.sh. The empty first and last
+  # fields isolate the surrounding JSON from the data when the shell splits
+  # on '|'. Neither base64 nor validated environment names contain '|', ';'
+  # or ':', so no escaping or additional JSON utility is needed on Unix.
   query_unix = {
-    // If it's Unix, use base64-encoded strings with a special separator that we can easily use to separate in shell, 
-    // without needing to install jq. The "|" character will never be found in base64-encoded content and it doesn't
-    // need to be escaped, so it's a good option.
-    "" = join("|", [
-      "",
-      local.query_windows.execution_id,
-      local.query_windows.directory,
-      local.query_windows.environment,
-      local.query_windows.timeout,
-      local.query_windows.exit_on_nonzero,
-      local.query_windows.exit_on_stderr,
-      local.query_windows.exit_on_timeout,
-      local.query_windows.debug,
-      local.query_windows.command,
-      base64encode(local.var_unix_interpreter),
-      ""
+    payload = join("|", [
+      "", local.request.command,
+      join(";", [for k, v in local.child_env : "${k}:${base64encode(v)}"]),
+      local.request.timeout, local.request.debug_dir, local.request.debug_raw_output,
+      base64encode(var.unix_interpreter), ""
     ])
   }
+  # The two objects have different keys but the provider accepts either as
+  # a map(string). Convert before selecting so Terraform sees a common type.
+  query = local.is_windows ? tomap(local.query_windows) : tomap(local.query_unix)
 
-  query = local.is_windows ? local.query_windows : local.query_unix
+  # Every known JSON value (including null) encodes to a nonempty string.
+  # An unknown nested value makes the whole encoding unknown, deferring the
+  # data source without passing dependency contents to the command. uuid()
+  # is also unknown during planning and forces the same deferral on request.
+  ready = length(jsonencode(var.dynamic_depends_on)) > 0 && (var.force_wait_for_apply ? uuid() != "" : true)
 }
 
-// Run the command
 data "external" "run" {
-  program = local.is_windows ? ["powershell.exe", "${abspath(path.module)}/run.ps1"] : [local.var_unix_interpreter, "${abspath(path.module)}/run.sh"]
-  // Mark the query as sensitive just so it doesn't show up in the plan output.
-  // Since it's all base64-encoded anyways, showing it in the plan wouldn't be useful
-  // We want to support older versions of TF that don't have the sensitive function though,
-  // so fall back to not marking it as sensitive.
-  query       = local.var_suppress_console && !local.is_debug ? try(sensitive(local.query), local.query) : local.query
-  working_dir = local.wait_for_apply == "" ? local.var_working_dir : local.var_working_dir
+  # Use absolute script paths because the provider starts the wrapper in the
+  # caller's working directory, which need not contain the installed module.
+  program     = local.is_windows ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", abspath("${path.module}/run.ps1")] : [var.unix_interpreter, abspath("${path.module}/run.sh")]
+  working_dir = var.working_dir
+  # Console suppression is optional for ordinary queries. Sensitive overrides
+  # always require redaction, even if diagnostics are enabled.
+  query = local.ready ? [local.query, sensitive(local.query)][var.suppress_console || local.has_secrets ? 1 : 0] : null
+
+  lifecycle {
+    precondition {
+      condition     = !local.is_windows || length(distinct(local.windows_names)) == length(local.windows_names)
+      error_message = "On Windows, names in environment must be unique ignoring case."
+    }
+    precondition {
+      condition     = !local.is_windows || length(distinct(local.windows_sensitive_names)) == length(local.windows_sensitive_names)
+      error_message = "On Windows, names in environment_sensitive must be unique ignoring case."
+    }
+    # Reject the invalid combination before a command with side effects can run.
+    precondition {
+      condition     = !var.debug_raw_output || local.debug_dir != null
+      error_message = "debug_raw_output requires debug_dir."
+    }
+    # A successful wrapper must return two UTF-8 streams and a consistent
+    # status pair. Only a confirmed timeout permits the literal "null" code.
+    postcondition {
+      condition = try(
+        (self.result.timed_out == "true" ? self.result.exit_code == "null" : self.result.timed_out == "false" && can(regex("^-?[0-9]+$", self.result.exit_code))) &&
+        can(base64decode(self.result.stdout)) && can(base64decode(self.result.stderr)), false
+      )
+      error_message = "The shell runner returned an invalid status or non-UTF-8 stream."
+    }
+    # These policies apply identically to both runners. A timeout has no
+    # command exit code, so it must not trigger the nonzero-exit condition.
+    postcondition {
+      condition     = !var.fail_on_timeout || self.result.timed_out != "true"
+      error_message = "Shell command timed out after ${coalesce(local.timeout, 0)} seconds."
+    }
+    postcondition {
+      condition     = !var.fail_on_nonzero_exit_code || self.result.timed_out == "true" || self.result.exit_code == "0"
+      error_message = "Shell command returned exit code ${self.result.exit_code}."
+    }
+    postcondition {
+      # A fatal timeout takes precedence. For a nonfatal timeout, check any
+      # partial stderr using the same newline rules as the public output.
+      # Refer to the map, not the raw field, in Terraform's failure diagnostics.
+      condition     = !var.fail_on_stderr || (var.fail_on_timeout && self.result.timed_out == "true") || chomp(replace(base64decode(lookup(self.result, "stderr")), "\r", "")) == ""
+      error_message = "Shell command wrote to stderr."
+    }
+  }
 }
 
 locals {
-  // Replace all "\r\n" (considered by Terraform to be a single character) with "\n", and remove any extraneous "\r".
-  // This helps ensure a consistent output across platforms.
-  stderr = trimsuffix(replace(replace(base64decode(data.external.run.result.stderr), "\r", ""), "\r\n", "\n"), "\n")
-  stdout = trimsuffix(replace(replace(base64decode(data.external.run.result.stdout), "\r", ""), "\r\n", "\n"), "\n")
-  // This checks if the stderr/stdout contains any of the values of the `environment_sensitive` input variable.
-  // We use `replace` to check for the presence, even though the recommended tool is `regexall`, because
-  // we don't control what the search string is, so it could be a regex pattern, but we want to treat
-  // it as a literal.
-  stderr_contains_sensitive = length([
-    for k, v in local.var_environment_sensitive :
-    true
-    if length(replace(local.stderr, v, "")) != length(local.stderr)
-  ]) > 0
-  stdout_contains_sensitive = length([
-    for k, v in local.var_environment_sensitive :
-    true
-    if length(replace(local.stdout, v, "")) != length(local.stdout)
-  ]) > 0
-  // The `try` is to support versions of Terraform that don't support `sensitive`.
-  stderr_censored = local.stderr_contains_sensitive ? try(sensitive(local.stderr), local.stderr) : local.stderr
-  stdout_censored = local.stdout_contains_sensitive ? try(sensitive(local.stdout), local.stdout) : local.stdout
-  exitcode_str    = trimspace(replace(replace(base64decode(data.external.run.result.exitcode), "\r", ""), "\r\n", "\n"))
-  exitcode        = local.exitcode_str == "null" ? null : tonumber(local.exitcode_str)
+  # Both runners return raw bytes. Convert once here for the public outputs,
+  # retaining indentation, trailing spaces and newlines inside the text.
+  streams = {
+    for name in ["stdout", "stderr"] :
+    name => chomp(replace(base64decode(data.external.run.result[name]), "\r", ""))
+  }
+  # A heredoc normally ends with a newline, but the returned stream does not.
+  # Match the original and trimmed forms without altering the child's input.
+  # Never search for an empty string: it would match every stream.
+  sensitive_literals = distinct(compact(flatten([
+    for value in local.environment_sensitive : [value, chomp(value)]
+  ])))
+  contains_sensitive = {
+    for name, text in local.streams : name => nonsensitive(anytrue([
+      for value in local.sensitive_literals : strcontains(text, value)
+    ]))
+  }
+  # As with the request, tuple indexing keeps a sensitive alternative from
+  # marking the selected plain value sensitive when there was no match.
+  output_streams = {
+    for name, text in local.streams : name => [text, sensitive(text)][local.contains_sensitive[name] ? 1 : 0]
+  }
 }
