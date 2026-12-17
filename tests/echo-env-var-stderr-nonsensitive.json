@@ -1,7 +1,5 @@
 {
-    "platforms": [
-        "unix"
-    ],
+    "command_windows": "[Console]::Error.WriteLine(\"$Env:INPUT-$Env:lowerINPUT1234-$Env:MULTILINE\")",
     "command_unix": ">&2 echo \"${INPUT}-${lowerINPUT1234}-${MULTILINE}\"",
     "environment": {
         "INPUT": "hello world",

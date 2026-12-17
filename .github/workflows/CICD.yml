@@ -11,10 +11,7 @@ jobs:
         id: matrix
         uses: Invicton-Labs/terraform-module-testing/matrix@v0.1.0
         with:
-          minimum_tf_version: '0.13.1'
-          # 0.15.0 - 0.15.3 has a bug where it doesn't like sensitive-marked outputs
-          # 0.13.0 and 1.3.0 have bugs where it doesn't find a map value properly
-          excluded_tf_versions: '0.15.0,0.15.1,0.15.2,0.15.3,1.3.0'
+          minimum_tf_version: '1.5.0'
 
       - name: Output Matrix
         run: |
@@ -58,12 +55,67 @@ jobs:
         with:
           tf_path: tester
           
+  # The generated matrix checks Terraform compatibility. These jobs also
+  # inspect the native runner protocol and expected Terraform failures.
+  # Pin the exact supported floor separately from the latest patch per minor.
+  Integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            version: latest
+          - os: macos-latest
+            version: latest
+            interpreter: /bin/sh
+            backend: perl
+          - os: ubuntu-latest
+            version: latest
+            interpreter: /bin/bash
+          - os: ubuntu-latest
+            version: latest
+            interpreter: /bin/dash
+          - os: ubuntu-latest
+            version: latest
+            interpreter: /bin/ash
+          - os: ubuntu-latest
+            version: 1.5.0
+            interpreter: /bin/sh
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ matrix.version }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+      - run: terraform -chdir=tester init -backend=false
+      - run: terraform -chdir=tester validate
+      - run: terraform -chdir=tester plan -input=false
+      - name: Native runner and policy tests
+        if: matrix.interpreter != '/bin/ash'
+        env:
+          # Selecting a shell does not select its timeout implementation.
+          # Force the Perl fallback on macOS even if coreutils is installed.
+          # The integration suite checks the actual backend in the debug log.
+          TEST_SHELL: ${{ matrix.interpreter }}
+          TEST_BACKEND: ${{ matrix.backend || (runner.os == 'Linux' && 'gnu' || '') }}
+        run: python3 tester/integration.py
+      # Use Alpine's userland for both ash and timeout; invoking ash alone on
+      # the Ubuntu host would still find GNU timeout on PATH.
+      - name: BusyBox ash and timeout
+        if: matrix.interpreter == '/bin/ash'
+        run: |
+          docker run --rm -v "$PWD:/module" -v "$(command -v terraform):/usr/local/bin/terraform:ro" \
+            -w /module -e TEST_SHELL=/bin/ash -e TEST_BACKEND=busybox alpine:latest \
+            sh -ec 'apk add --no-cache python3 procps; python3 tester/integration.py'
+
   # This job just waits for all other jobs to pass. We have it here
   # so our branch protection rule can reference a single job, instead
   # of needing to list every matrix value of every job above.
   Passed:
     runs-on: ubuntu-latest
-    needs: [Test]
+    needs: [Test, Integration]
     steps:
     - name: Mark tests as passed
       run: echo "🎉"

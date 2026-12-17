@@ -11,7 +11,7 @@ This module provides a wrapper for running shell scripts as data sources (re-run
 - Optional Terraform failure when an error in the given command occurs
 - Optional timeouts for commands
 
-For Windows, this module should work on any system that supports a relatively modern version of PowerShell. For Unix (Linux and MacOS), this module should work on any POSIX-compatible shell that supports `echo`, `cat`, `cut`, `head`, and `base64` (which is the vast majority of out-of-the-box systems).
+Requires Terraform **1.5.0+**, `hashicorp/external`, and either Windows PowerShell 5.1 or a POSIX shell with `cat`, `uname` and `base64`.
 
 For a similar module that **runs as a resource** (only re-runs the command on resource re-create or on a change in a trigger), see [this module](https://registry.terraform.io/modules/Invicton-Labs/shell-resource/external/latest) on the Terraform Registry.
 
@@ -20,7 +20,22 @@ For a similar module that **runs as a resource** (only re-runs the command on re
 1. If only one of `command_unix` or `command_windows` is provided, that one will be used on all operating systems.
 2. Carriage returns (`\r`) are removed in all input commands. This is because Powershell doesn't require them to be present, but Unix shells don't support them, so removing them allows the same command to be used on both types of machine.
 3. Carriage returns (`\r`) are removed from all outputs. This is to help ensure a consistent output across platforms.
-4. Trailing newlines are trimmed for the `stdout` and `stderr` outputs. This is due to limitations with POSIX-compatible file reading and to ensure consistency between executions of the same Terraform configuration on Windows- and Unix-based machines.
+4. All trailing newlines are trimmed from `stdout` and `stderr`, but trailing spaces are preserved.
+
+## Deadlines and failures
+
+Set `timeout` to a positive whole number of seconds. Zero and `null` disable it. On Unix a deadline needs GNU `timeout`, BusyBox `timeout` with `setsid`, or Perl (macOS fallback). Windows uses an elapsed-time budget. Descendant termination is best effort, especially for detached processes and processes spawned during Windows cleanup.
+
+Terraform postconditions implement `fail_on_timeout` and `fail_on_nonzero_exit_code` (default true) and `fail_on_stderr` (default false). With `fail_on_timeout = false`, a timeout returns `timed_out = true`, `exit_code = null` and the available partial streams.
+
+## Migration from v0.4.2 and debugging
+
+- Replace `execution_id` with `debug_dir = "{directory}"` to retain progress, backend, elapsed time and status in a unique directory for each invocation. Relative paths resolve from the root module, independent of `working_dir`. Unix diagnostics also need `mkdir`, `mktemp` and `date`. Omit `debug_dir` for no module file writes.
+- Add `debug_raw_output = true` only when needed. Files named `stdout` and `stderr` include raw bytes before newline normalization, even for failed commands. They may contain secrets.
+
+## Local tests
+
+Run `terraform fmt -check -recursive`, `terraform -chdir=tester init -backend=false`, `terraform -chdir=tester validate` and `terraform -chdir=tester plan -input=false` from the module root. For the additional watchdog, concurrency, debug and failure tests, use `python tester\integration.py` on Windows or `TEST_SHELL=/bin/sh python3 tester/integration.py` on Unix. Repeat with `/bin/bash`, `/bin/dash` or `/bin/ash` where available. Python is a test dependency only.
 
 ## Usage
 

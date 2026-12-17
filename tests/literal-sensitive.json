@@ -1,0 +1,11 @@
+{
+    "command_unix": "printf '%s\\n\\n' \"$TOKEN\"; printf 'other  \\n\\n' >&2",
+    "command_windows": "[Console]::Write(\"$env:TOKEN`n`n\"); [Console]::Error.Write(\"other  `n`n\")",
+    "environment": { "TOKEN": "public" },
+    "environment_sensitive": { "TOKEN": "/.*/", "EMPTY": "" },
+    "expected_stdout": "/.*/",
+    "expected_stderr": "other  ",
+    "expected_stdout_sensitive": true,
+    "expected_stderr_sensitive": false,
+    "expected_exit_code": 0
+}

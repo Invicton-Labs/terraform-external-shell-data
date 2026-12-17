@@ -1,208 +1,379 @@
-set -e
-if ! [ -z "$BASH" ] ; then
-    # Only Bash supports this feature
-    set -o pipefail
-fi
-# Set this after checking for the BASH variable
-set -u
+#!/bin/sh
+# Terraform starts this script without arguments. The outer invocation owns the
+# provider protocol: read one request, capture the command, then write one JSON
+# object. For a timed run it starts this same script again in a relay mode so
+# the command and its pipe readers can be stopped without killing the encoders.
+#
+# There are three different statuses to keep separate:
+#   code   = exit status of the caller's command, returned as data to Terraform
+#   status = exit status of the supervisor, used to detect deadline expiry
+#   exit   = this script's own status, nonzero for a runner error
+# Terraform, not this script, applies the caller's fail_on_* settings.
 
-# This checks if we're running on MacOS
-_kernel_name="$(uname -s)"
-case "${_kernel_name}" in
-    darwin*|Darwin*)    
-        # It's MacOS.
-        # Mac doesn't support the "-d" flag for base64 decoding, 
-        # so we have to use the full "--decode" flag instead.
-        _decode_flag="--decode"
-        # Mac doesn't support the "-w" flag for base64 wrapping, 
-        # and it isn't needed because by default it doens't break lines.
-        _wrap_flag="" ;;
-    *)
-        # It's NOT MacOS.
-        # Not all Linux base64 installs (e.g. BusyBox) support the full
-        # "--decode" flag. So, we use "-d" here, since it's supported
-        # by everything except MacOS.
-        _decode_flag="-d"
-        # All non-Mac installs need this to be specified to prevent line
-        # wrapping, which adds newlines that we don't want.
-        _wrap_flag="-w0" ;;
+# Treat unset variables and unhandled failures as errors. Disable globbing
+# because we deliberately use unquoted field splitting in two places below.
+set -eu
+set -f
+
+# Report a wrapper failure without reproducing command or environment data.
+fail() {
+    printf 'Shell runner failed: %s\n' "$1" >&2
+    exit 1
+}
+
+# macOS base64 accepts --decode and emits one line by default. GNU and BusyBox
+# accept -d and need -w0: a wrapped line would break the record format below.
+case "$(uname -s)" in
+    Darwin) decode_flag=--decode; wrap_flag= ;;
+    *) decode_flag=-d; wrap_flag=-w0 ;;
 esac
 
-# This checks if the "-n" flag is supported on this shell, and sets vars accordingly
-if [ "`echo -n`" = "-n" ] ; then
-  _echo_n=""
-  _echo_c="\c"
-else
-  _echo_n="-n"
-  _echo_c=""
+# Decode one unwrapped base64 field. BusyBox silently skips non-alphabet
+# characters, so reject them before a malformed command can become a no-op.
+decode() {
+    case "$1" in *[!A-Za-z0-9+/=]*) return 1 ;; esac
+    [ $((${#1} % 4)) -eq 0 ] || return 1
+    printf '%s' "$1" | base64 "$decode_flag"
+}
+
+# Return a timed-out stream as base64, dropping only a valid unfinished UTF-8
+# character. Two base64 quartets cover the last 4-6 bytes, so we can inspect
+# the suffix without decoding the whole stream or storing binary data in sh.
+complete_utf8() (
+    [ -n "$1" ] || return 0
+    original=$1
+    # Do not use the entire prefix as a shell pattern to extract the tail:
+    # repeated bytes can make pattern matching quadratic on large captures.
+    tail=$(printf '%s' "$1" | tail -c 8) || fail 'reading encoded suffix'
+    bytes=$(decode "$tail" | od -An -tu1) || fail 'reading UTF-8 suffix'
+    set -- $bytes
+    count=$#
+    # At most three bytes of a four-byte character can be incomplete. Find
+    # the last lead byte, ignoring complete characters earlier in the suffix.
+    while [ "$#" -gt 3 ]; do shift; done
+    while [ "$#" -gt 0 ]; do
+        lead=$1
+        pending=$#
+        shift
+        if [ "$lead" -lt 194 ] || [ "$lead" -gt 244 ]; then continue; fi
+        if [ "$lead" -lt 224 ]; then width=2
+        elif [ "$lead" -lt 240 ]; then width=3
+        else width=4
+        fi
+        [ "$pending" -lt "$width" ] || continue
+
+        # Do not turn malformed sequences into apparently valid text. The
+        # first continuation also excludes overlong encodings, surrogate code
+        # points and values above U+10FFFF. Terraform rejects any invalid bytes.
+        min=128
+        max=191
+        case "$lead" in
+            224) min=160 ;;
+            237) max=159 ;;
+            240) min=144 ;;
+            244) max=143 ;;
+        esac
+        if [ "$#" -gt 0 ] && { [ "$1" -lt "$min" ] || [ "$1" -gt "$max" ]; }; then continue; fi
+        if [ "$#" -gt 1 ] && { [ "$2" -lt 128 ] || [ "$2" -gt 191 ]; }; then continue; fi
+
+        keep=$((count - pending))
+        if [ "$keep" -gt 0 ]; then
+            tail=$(decode "$tail" | head -c "$keep" | base64 $wrap_flag)
+        else
+            tail=
+        fi
+        if [ "${#original}" -gt 8 ]; then printf '%s' "${original%????????}"; fi
+        printf '%s' "$tail"
+        return 0
+    done
+    printf '%s' "$original"
+)
+
+# main.tf sends {"payload":"|command|environment|seconds|debug_dir|raw|shell|"}.
+# The leading and trailing separators put the JSON punctuation in $1 and $8.
+# All free-form fields are base64; names and fixed tokens cannot contain '|'.
+# This lets us parse this specific envelope without a general-purpose JSON parser.
+#
+# Save the invocation mode before replacing the script arguments with the eight
+# fields. A non-whitespace IFS preserves empty fields such as an absent debug_dir.
+mode=${1-main}
+request=$(cat)
+IFS='|'
+set -- $request
+unset IFS
+[ "$#" -eq 8 ] || fail 'invalid request'
+source_b64=$2
+environment=$3
+seconds=$4
+debug_b64=$5
+raw=$6
+shell=$(decode "$7")
+
+# Run the decoded command in the requested shell and return its exit status.
+# The parentheses give the function its own process environment. In particular,
+# an overridden PATH must not change how the parent locates timeout or base64.
+execute() (
+    # Until the parent receives "prepared", a nonzero status belongs to the
+    # wrapper, not to user code. This includes fatal errors from shell builtins.
+    command_text=$(decode "$source_b64") || exit 1
+
+    # Use the function's argument list as a POSIX array. Each argument holds a
+    # complete NAME=value pair, even if the value contains spaces or newlines.
+    # Decode everything before exporting anything: the caller may set IFS, PATH,
+    # or even a variable whose name matches one of our working variables.
+    set --
+    while [ -n "$environment" ]; do
+        # %% removes the longest matching suffix, leaving the first entry.
+        # # consumes that entry and its delimiter. The last entry has no ';'.
+        entry=${environment%%;*}
+        if [ "$entry" = "$environment" ]; then environment=; else environment=${environment#*;}; fi
+        # Split NAME:base64(value) at ':'. Command substitution strips trailing
+        # newlines, so append a dot after decoding and remove just that last dot.
+        value=$(decode "${entry#*:}" && printf .) || exit 1
+        set -- "$@" "${entry%%:*}=${value%.}"
+    done
+    # The last two arguments survive the export loop, even if the caller sets
+    # variables named 'shell' and 'command_text'. No value is evaluated as code.
+    set -- "$@" "$shell" "$command_text"
+    while [ "$#" -gt 2 ]; do
+        export "$1" || exit 1
+        shift
+    done
+    command -v "$1" >/dev/null || exit 1
+    printf 'prepared\n' >&3
+    # Replace this subshell with the command shell. Leave stdin at EOF and
+    # inherit only the normal streams, not our private status and routing FDs.
+    exec "$1" -c "$2" 3>&- 4>&- 5>&- 6>&-
+)
+
+# Handle BusyBox's ALRM by stopping the relay's entire process group.
+# BusyBox signals its immediate child. The outer invocation uses setsid so
+# process group 0 here means the new group, not Terraform's process group.
+expire_session() {
+    # Record the cause before killing the relay. Ignore our own TERM so we can
+    # still send KILL to any group members that outlive the grace period.
+    printf 'expired\n' >&3
+    trap '' TERM
+    kill -TERM 0
+    sleep 1
+    kill -KILL 0
+}
+
+# Forward both streams to the outer encoders and report the command status
+# and each successful end-of-stream separately on FD 3.
+#
+# Read the redirections from the outside in. A pipeline assigns stdout to the
+# pipe BEFORE applying a command's explicit redirections:
+#
+#   command stdout  -> inner pipe -> cat >&6 -> outer stdout encoder
+#   command stderr  -> FD 5       -> outer pipe -> cat >&4 -> stderr encoder
+#
+# The function's 6>&1 saves the original stdout. The group's 5>&1 saves the
+# outer pipe before the inner pipeline redirects stdout again. The two cats
+# stay in the timed group so that a grandchild holding a pipe open cannot
+# force the encoders to wait for EOF indefinitely after the deadline.
+relay() {
+    {
+        {
+            # A nonzero command is a result, not a reason for set -e to abort.
+            code=0
+            execute 2>&5 || code=$?
+            printf 'code:%s\n' "$code" >&3
+        } | cat >&6 && printf 'out-eof\n' >&3
+    } 5>&1 | cat >&4 && printf 'err-eof\n' >&3
+} 6>&1
+
+# A timed invocation receives the original request again on stdin. Dispatch
+# it before choosing a backend or creating a second diagnostics directory.
+case "${1-}" in
+    *'payload'*) ;;
+    *) fail 'invalid payload' ;;
+esac
+if [ "$mode" = busybox ]; then
+    # A trapped signal interrupts wait. Running the pipeline in the foreground
+    # could delay the trap until the very command we need to stop has exited.
+    trap expire_session ALRM
+    relay &
+    wait "$!"
+    exit 0
+elif [ "$mode" = gnu ]; then
+    # Keep the supervisor alive for timeout's KILL escalation if a descendant
+    # ignores TERM. The forwarding pipes must still close on TERM.
+    trap 'printf "expired\n" >&3; sleep 2' TERM
+    relay &
+    wait "$!"
+    exit 0
+elif [ "$mode" = relay ]; then
+    # The Perl parent handles signals and escalation itself.
+    relay
+    exit 0
 fi
 
-_raw_input="$(cat)"
-
-# We know that all of the inputs are base64-encoded, and "|" is not a valid base64 character, so therefore it
-# cannot possibly be included in the stdin.
-IFS="|"
-set -o noglob
-set -- $_raw_input""
-_execution_id="$(echo "${2}" | base64 $_decode_flag)"
-_directory="$(echo "${3}" | base64 $_decode_flag)"
-_environment="$(echo "${4}" | base64 $_decode_flag)"
-_timeout="$(echo "${5}" | base64 $_decode_flag)"
-_exit_on_nonzero="$(echo "${6}" | base64 $_decode_flag)"
-_exit_on_stderr="$(echo "${7}" | base64 $_decode_flag)"
-_exit_on_timeout="$(echo "${8}" | base64 $_decode_flag)"
-_debug="$(echo "${9}" | base64 $_decode_flag)"
-_command_b64="${10}"
-_shell="$(echo "${11}" | base64 $_decode_flag)"
-
-# Generate a random/unique ID if an ID wasn't explicitly set
-if [ "$_execution_id" = " " ] ; then
-    # We try many different strategies for generating a random number, hoping that at least one will succeed,
-    # since each OS/shell supports a different combination.
-    if [ -e /proc/sys/kernel/random/uuid ] ; then
-        _execution_id="$(cat /proc/sys/kernel/random/uuid)"
-    elif [ -e /dev/urandom ] ; then
-        # Using head instead of cat here seems odd, and it is, but it deals with a pipefail
-        # issue on MacOS that occurs if you use cat instead.
-        _execution_id="$(head -c 10000 /dev/urandom | LC_ALL=C tr -dc '[:alnum:]' | head -c 40)"
-    elif [ -e /dev/random ] ; then
-        _execution_id="$(head -c 10000 /dev/random | LC_ALL=C tr -dc '[:alnum:]' | head -c 40)"
+# Skip capability checks entirely for unlimited runs. The programs named
+# 'timeout' differ in both their supported flags and which processes they signal.
+backend=none
+if [ "$seconds" != 0 ]; then
+    if timeout --version 2>/dev/null | grep -q 'GNU coreutils'; then
+        backend=gnu
+    elif command -v timeout >/dev/null && command -v setsid >/dev/null && timeout --help 2>&1 | grep -q BusyBox; then
+        backend=busybox
+    elif command -v perl >/dev/null; then
+        backend=perl
     else
-        _execution_id="$RANDOM-$RANDOM-$RANDOM-$RANDOM"
+        fail 'deadline requires GNU timeout, BusyBox timeout with setsid, or Perl'
     fi
 fi
 
-# The filenames to direct output to
-_stderrfile="$_directory/$_execution_id.stderr"
-_stdoutfile="$_directory/$_execution_id.stdout"
-_debugfile="$_directory/$_execution_id.debug"
+# Only the outer invocation writes diagnostics. Create the unique directory
+# before running the command so setup failures do not follow command side effects.
+debug_path=
+if [ -n "$debug_b64" ]; then
+    parent=$(decode "$debug_b64")
+    mkdir -p "$parent" || fail 'preparing debug directory'
+    debug_path=$(mktemp -d "$parent/run.XXXXXXXXXX") || fail 'preparing debug directory'
+    started=$(date +%s)
+    printf 'platform=unix\ninterpreter=%s\nbackend=%s\ntimeout=%s\nphase=starting\n' \
+        "$shell" "$backend" "$seconds" > "$debug_path/metadata.log"
+fi
 
-if [ $_debug = "true" ] ; then echo "Arguments loaded" > "$_debugfile"; fi
+# Run directly or launch a timed relay. Return the supervisor status to capture;
+# the command's own status travels on FD 3, even when it happens to be 124.
+# Replaying the request on stdin avoids putting the whole payload in argv.
+supervise() {
+    case "$backend" in
+        none)
+            # Without a deadline the encoders can read directly from the child.
+            code=0
+            execute 2>&4 || code=$?
+            printf 'code:%s\n' "$code" >&3 ;;
+        gnu)
+            # TERM at the deadline, KILL one second later if still running.
+            printf '%s' "$request" | timeout -k 1 "$seconds" "$shell" "$0" gnu ;;
+        busybox)
+            # ALRM invokes expire_session in the isolated relay.
+            printf '%s' "$request" | timeout -s ALRM "$seconds" setsid "$shell" "$0" busybox ;;
+        perl)
+            # Keep Perl as the parent. An alarm followed by exec would only
+            # signal the replacement process, leaving its children unsupervised.
+            # The child creates a session; negative PIDs target its whole group.
+            printf '%s' "$request" | perl -MPOSIX -e '
+                my $seconds = shift;
+                my $child = fork();
+                die "fork failed" unless defined $child;
+                if (!$child) {
+                    POSIX::setsid() >= 0 or die "setsid failed";
+                    exec @ARGV or die "relay failed";
+                }
+                $SIG{ALRM} = sub {
+                    kill "TERM", -$child;
+                    sleep 1;
+                    kill "KILL", -$child;
+                    waitpid $child, 0;
+                    exit 124;
+                };
+                alarm $seconds;
+                waitpid $child, 0;
+                alarm 0;
+                exit($? == 0 ? 0 : 1);
+            ' "$seconds" "$shell" "$0" relay ;;
+    esac
+}
 
-# Split the env var input on semicolons. We use semicolons because we know
-# that neither the base64-encoded name or value will contain a semicolon.
-IFS=";"
-set -o noglob
-set -- $_environment""
-for _env in "$@"; do
-    if [ -z "$_env" ] ; then
-        continue
-    fi
-    # For each env var, split it on a colon. We use colons because we know
-    # that neither the env var name nor the base64-encoded value will contain
-    # a colon.
-    _key="$(echo $_echo_n "${_env}${_echo_c}" | cut -d':' -f1 | base64 $_decode_flag)"
-    _val="$(echo $_echo_n "${_env}${_echo_c}" | cut -d':' -f2 | base64 $_decode_flag)"
-    export "$_key"="$_val"
+# Capture both streams concurrently without files, FIFOs or process substitution.
+# Write newline-delimited records to FD 3, never raw child output. The caller
+# saved FD 3 before either nested command substitution changed stdout.
+#
+#   outer $(...) -> stderr encoder -> err
+#   inner $(...) -> stdout encoder -> out
+#
+# The outer pipeline's 4>&1 gives supervise a route to the stderr encoder that
+# bypasses the inner pipeline. A child can fill either pipe first, so draining
+# one stream to completion before starting the other would risk deadlock.
+# Only the *finished* base64 strings are printed as records, stdout first and
+# stderr last. This avoids interleaving large writes to the shared record pipe.
+capture() {
+    err=$(
+        {
+            out=$(
+                {
+                    status=0
+                    # Supervisor diagnostics (including signal notices) are not child stderr.
+                    supervise || status=$?
+                    # POSIX pipelines normally return only the last command's
+                    # status. Record the producer's status before base64 hides it.
+                    printf 'status:%s\n' "$status" >&3
+                } | base64 $wrap_flag
+            ) || exit 1
+            printf 'stdout:%s\n' "$out" >&3
+        } 4>&1 | base64 $wrap_flag
+    ) || fail 'encoding stderr'
+    printf 'stderr:%s\n' "$err" >&3
+}
+
+# Point FD 3 at this substitution's stdout. Control records may arrive in
+# different orders; parse by tag and distinguish missing records from empty
+# streams. The literal newline is the only field separator for this pass.
+records=$(capture 3>&1)
+status=missing
+code=missing
+prepared=false
+expired=false
+out_eof=false
+err_eof=false
+IFS='
+'
+for record in $records; do
+    case "$record" in
+        status:*) status=${record#*:} ;;
+        code:*) code=${record#*:} ;;
+        prepared) prepared=true ;;
+        expired) expired=true ;;
+        out-eof) out_eof=true ;;
+        err-eof) err_eof=true ;;
+        stdout:*) out=${record#*:} ;;
+        stderr:*) err=${record#*:} ;;
+        *) fail 'invalid capture record' ;;
+    esac
 done
-
-# A command to run at the very end of the input script. This forces the script to
-# always exit with the exit code of the last command that returned an exit code.
-_cmd_suffix=<<EOF
-exit $?
-EOF
-
-# This is a custom function that executes the command, but interrupts it with a SIGALARM
-# if it runs for too long. Not all operating systems have "timeout" built in, so
-# we need to have a custom function that simulates it.
-perl_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
-
-# Run the command, but don't exit this script on an error
-_timed_out="false"
-if [ $_timeout -eq 0 ] ; then
-    # No timeout is set, so run the command without a timeout
-    if [ $_debug = "true" ] ; then echo "Starting process with no timeout" >> "$_debugfile"; fi
-    set +e
-    2>"$_stderrfile" >"$_stdoutfile" $_shell -c "$(echo "${_command_b64}" | base64 $_decode_flag)${_cmd_suffix}"
-    _exitcode=$?
-    set -e
+unset IFS
+# ${name+x} expands to x even if the encoder produced an empty string.
+[ "${out+x}${err+x}" = xx ] || fail 'incomplete capture'
+# GNU timeout can return 137 when KILL also stops the supervisor. Require
+# evidence of the preceding TERM (GNU) or ALRM (BusyBox) for this ambiguous
+# status. A supervisor killed independently of the deadline is a runner error.
+case "$backend:$status" in
+    gnu:124|perl:124) expired=true ;;
+    gnu:137|busybox:137) [ "$expired" = true ] || fail 'interrupted supervisor' ;;
+    *:0) ;;
+    *) fail 'command supervision' ;;
+esac
+if [ "$expired" = true ]; then
+    # The shell itself may have exited before a descendant released the pipes.
+    # Timeout takes precedence over any code already collected in that case.
+    code=null
 else
-    # Add a prefix to the command, which wraps the commands in a block
-    _cmd_prefix=<<EOF
-{
-EOF
-    # Extend the suffix after the command, which redirects all stderr to a new descriptor
-    # We do this so that when timeout alarm signals cause the shell to print the signal
-    # description, it doesn't get captured into the stderr that we actually want.
-    _cmd_suffix=<<EOF
-$_cmd_suffix
-} 2>&3
-EOF
-    # Default to using the built-in timeout command
-    _timeout_cmd="timeout"
-    if ! command -v $_timeout_cmd >/dev/null 2>/dev/null; then
-        # If it doesn't exist though, use the custom Perl one we created
-        _timeout_cmd="perl_timeout"
-    fi
-
-    # There is a timeout set, so run the command with it
-    if [ $_debug = "true" ] ; then echo "Starting process with a $_timeout second timeout" >> "$_debugfile"; fi
-    set +e
-    $_timeout_cmd $_timeout 3>"$_stderrfile" >"$_stdoutfile" $_shell -c "${_cmd_prefix}$(echo "${_command_b64}" | base64 $_decode_flag)${_cmd_suffix}"
-    _exitcode=$?
-    set -e
-    # Check if it timed out. 142 is the exit code from a Perl alarm signal, 124 is the exit code from most built-in 
-    # "timeout" commands, and 143 is the exit code from the Busybox "timeout" command.
-    if [ $_exitcode -eq 142 ] || [ $_exitcode -eq 124 ] || [ $_exitcode -eq 143 ] ; then
-        if [ $_debug = "true" ] ; then echo "Process timed out after $_timeout seconds" >> "$_debugfile"; fi
-        _timed_out="true"
-    fi
+    [ "$prepared" = true ] || fail 'preparing command or environment'
+    [ "$code" != missing ] || fail 'missing exit code'
+    [ "$backend" = none ] || [ "$out_eof:$err_eof" = true:true ] || fail 'incomplete relay'
 fi
 
-if [ $_debug = "true" ] ; then echo "Execution complete" >> "$_debugfile"; fi
-
-# Read the stderr and stdout files
-if [ $_debug = "true" ] ; then echo "Reading stdout file" >> "$_debugfile"; fi
-_stdout="$(cat "$_stdoutfile")"
-if [ $_debug = "true" ] ; then echo "Reading stderr file" >> "$_debugfile"; fi
-_stderr="$(cat "$_stderrfile")"
-if [ $_debug = "true" ] ; then echo "Finished reading output files" >> "$_debugfile"; fi
-
-# Delete the files, unless we're using debug mode
-if [ "$_debug" != "true" ] ; then
-    if [ $_debug = "true" ] ; then echo "Deleting stdout and stderr files" >> "$_debugfile"; fi
-    rm "$_stderrfile"
-    rm "$_stdoutfile"
-fi
-
-# Check if the execution timed out
-if [ "$_timed_out" = "true" ] ; then
-    if [ "$_exit_on_timeout" = "true" ] ; then
-        if [ $_debug = "true" ] ; then echo "Failing due to a timeout error" >> "$_debugfile"; fi
-        >&2 echo $_echo_n "Execution timed out after $_timeout seconds${_echo_c}"
-        exit 1
-    else
-        _exitcode="null"
+# Reconstruct opt-in files from the encoded bytes, before Terraform normalizes
+# line endings. date +%s gives whole-second precision even though both runners
+# report the duration in milliseconds.
+if [ -n "$debug_path" ]; then
+    if [ "$raw" = true ]; then
+        decode "$out" > "$debug_path/stdout"
+        decode "$err" > "$debug_path/stderr"
     fi
+    printf 'elapsed_ms=%s\nexit_code=%s\ntimed_out=%s\ncleanup=complete\nphase=complete\n' \
+        "$((($(date +%s) - started) * 1000))" "$code" "$expired" >> "$debug_path/metadata.log"
 fi
-
-# If we want to kill Terraform on a non-zero exit code and the exit code was non-zero, OR
-# we want to kill Terraform on a non-empty stderr and the stderr was non-empty
-if ( [ "$_exit_on_nonzero" = "true" ] && [ "$_exitcode" != "null" ] && [ $_exitcode -ne 0 ] ) || ( [ "$_exit_on_stderr" = "true" ] && ! [ -z "$_stderr" ] ) ; then
-    # If there was a stderr, write it out as an error
-    if ! [ -z "$_stderr" ] ; then
-        if [ $_debug = "true" ] && [ "$_exit_on_stderr" = "true" ] ; then echo "Failing due to presence of stderr output" >> "$_debugfile"; fi
-        >&2 echo $_echo_n "${_stderr}${_echo_c}"
-    fi
-
-    # If a non-zero exit code was given, exit with it
-    if ( [ "$_exitcode" != "null" ] && [ "$_exitcode" -ne 0 ] ); then
-        if [ $_debug = "true" ] && [ "$_exit_on_nonzero" = "true" ] ; then echo "Failing due to a non-zero exit code ($_exitcode)" >> "$_debugfile"; fi
-        exit $_exitcode
-    fi
-    if [ $_debug = "true" ] ; then echo -e "\nStdout:\n$_stdout" >> "$_debugfile"; fi
-    if [ $_debug = "true" ] ; then echo -e "\nStderr:\n$_stderr" >> "$_debugfile"; fi
-    # Otherwise, exit with a default non-zero exit code
-    exit 1
+# Keep raw diagnostics byte-exact. Only the Terraform text result can lose a
+# trailing partial character, and only when the supervisor stopped the writer.
+if [ "$expired" = true ]; then
+    out=$(complete_utf8 "$out")
+    err=$(complete_utf8 "$err")
 fi
-
-# Base64-encode the stdout and stderr for transmission back to Terraform
-_stdout_b64=$(echo $_echo_n "${_stdout}${_echo_c}" | base64 $_wrap_flag)
-_stderr_b64=$(echo $_echo_n "${_stderr}${_echo_c}" | base64 $_wrap_flag)
-_exitcode_b64=$(echo $_echo_n "${_exitcode}${_echo_c}" | base64 $_wrap_flag)
-
-# Echo a JSON string that Terraform can parse as the result
-echo $_echo_n "{\"stdout\": \"$_stdout_b64\", \"stderr\": \"$_stderr_b64\", \"exitcode\": \"$_exitcode_b64\"}${_echo_c}"
-
-if [ $_debug = "true" ] ; then echo "Done!" >> "$_debugfile"; fi
-exit 0
+# The external provider requires a map of strings, including "null" and
+# "true"/"false". Base64 and the fixed status tokens need no JSON escaping.
+printf '{"stdout":"%s","stderr":"%s","exit_code":"%s","timed_out":"%s"}\n' "$out" "$err" "$code" "$expired"
