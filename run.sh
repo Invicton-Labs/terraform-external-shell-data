@@ -21,7 +21,7 @@ fail() {
     exit 1
 }
 
-# macOS base64 accepts --decode and emits one line by default. GNU and BusyBox
+# macOS base64 accepts --decode and emits one line by default. GNU, uutils and BusyBox
 # accept -d and need -w0: a wrapped line would break the record format below.
 case "$(uname -s)" in
     Darwin) decode_flag=--decode; wrap_flag= ;;
@@ -196,7 +196,7 @@ if [ "$mode" = busybox ]; then
     relay &
     wait "$!"
     exit 0
-elif [ "$mode" = gnu ]; then
+elif [ "$mode" = term ]; then
     # Keep the supervisor alive for timeout's KILL escalation if a descendant
     # ignores TERM. The forwarding pipes must still close on TERM.
     trap 'printf "expired\n" >&3; sleep 2' TERM
@@ -213,15 +213,20 @@ fi
 # 'timeout' differ in both their supported flags and which processes they signal.
 backend=none
 if [ "$seconds" != 0 ]; then
-    if timeout --version 2>/dev/null | grep -q 'GNU coreutils'; then
-        backend=gnu
-    elif command -v timeout >/dev/null && command -v setsid >/dev/null && timeout --help 2>&1 | grep -q BusyBox; then
-        backend=busybox
-    elif command -v perl >/dev/null; then
-        backend=perl
-    else
-        fail 'deadline requires GNU timeout, BusyBox timeout with setsid, or Perl'
-    fi
+    # BusyBox has no --version, and Perl-only hosts may have no timeout at all.
+    timeout_version=$(timeout --version 2>/dev/null) || timeout_version=
+    case "$timeout_version" in
+        *'GNU coreutils'*) backend=gnu ;;
+        *'uutils coreutils'*) backend=uutils ;;
+        *)
+            if command -v timeout >/dev/null && command -v setsid >/dev/null && timeout --help 2>&1 | grep -q BusyBox; then
+                backend=busybox
+            elif command -v perl >/dev/null; then
+                backend=perl
+            else
+                fail 'deadline requires GNU or uutils timeout, BusyBox timeout with setsid, or Perl'
+            fi ;;
+    esac
 fi
 
 # Only the outer invocation writes diagnostics. Create the unique directory
@@ -246,9 +251,9 @@ supervise() {
             code=0
             execute 2>&4 || code=$?
             printf 'code:%s\n' "$code" >&3 ;;
-        gnu)
+        gnu|uutils)
             # TERM at the deadline, KILL one second later if still running.
-            printf '%s' "$request" | timeout -k 1 "$seconds" "$shell" "$0" gnu ;;
+            printf '%s' "$request" | timeout -k 1 "$seconds" "$shell" "$0" term ;;
         busybox)
             # ALRM invokes expire_session in the isolated relay.
             printf '%s' "$request" | timeout -s ALRM "$seconds" setsid "$shell" "$0" busybox ;;
@@ -338,12 +343,12 @@ done
 unset IFS
 # ${name+x} expands to x even if the encoder produced an empty string.
 [ "${out+x}${err+x}" = xx ] || fail 'incomplete capture'
-# GNU timeout can return 137 when KILL also stops the supervisor. Require
-# evidence of the preceding TERM (GNU) or ALRM (BusyBox) for this ambiguous
+# Exit 137 can mean escalation or an unrelated KILL. Require evidence
+# of the preceding TERM (GNU/uutils) or ALRM (BusyBox) for this ambiguous
 # status. A supervisor killed independently of the deadline is a runner error.
 case "$backend:$status" in
-    gnu:124|perl:124) expired=true ;;
-    gnu:137|busybox:137) [ "$expired" = true ] || fail 'interrupted supervisor' ;;
+    gnu:124|uutils:124|perl:124) expired=true ;;
+    gnu:137|uutils:137|busybox:137) [ "$expired" = true ] || fail 'interrupted supervisor' ;;
     *:0) ;;
     *) fail 'command supervision' ;;
 esac

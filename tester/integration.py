@@ -216,19 +216,25 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("preparing command or environment", proc.stderr)
             self.assertEqual(proc.stdout, "")
 
-    @unittest.skipIf(WINDOWS, "GNU timeout status")
+    @unittest.skipIf(WINDOWS, "GNU and uutils timeout status")
     def test_interrupted_supervisor(self):
-        """A GNU supervisor exiting 137 without the TERM marker is not a deadline."""
+        """Reject a GNU or uutils supervisor exiting 137 without the TERM marker."""
         # Standalone BusyBox ash prefers its built-in timeout over a PATH stub.
-        # A shell function takes precedence in all supported shells. The stub
-        # reports GNU capabilities but never launches or signals a real process.
-        stub = 'timeout() { if [ "$1" = --version ]; then echo "GNU coreutils"; else return 137; fi; }; . ./run.sh'
-        request = {"payload": f"|{encode('exit 0')}||5||false|{encode(SHELL)}|"}
-        proc = subprocess.run([SHELL, "-c", stub], cwd=self.module, input=json.dumps(request),
-                              text=True, capture_output=True, timeout=10)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("interrupted supervisor", proc.stderr)
-        self.assertEqual(proc.stdout, "")
+        # A shell function takes precedence in all supported shells.
+        for backend, version in (("gnu", "timeout (GNU coreutils) 9.4"),
+                                 ("uutils", "timeout (uutils coreutils) 0.10.0")):
+            with self.subTest(backend=backend):
+                debug = self.debug / backend
+                stub = ('timeout() { if [ "$1" = --version ]; then '
+                        f"echo '{version}'; else return 137; fi; }}; . ./run.sh")
+                request = {"payload": f"|{encode('exit 0')}||5|{encode(str(debug))}|false|{encode(SHELL)}|"}
+                proc = subprocess.run([SHELL, "-c", stub], cwd=self.module, input=json.dumps(request),
+                                      text=True, capture_output=True, timeout=10)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("interrupted supervisor", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                log = next(debug.glob("*/metadata.log")).read_text()
+                self.assertIn(f"backend={backend}\n", log)
 
     def test_text_and_status(self):
         """Check Unicode, native exit propagation and parser failure without a script file."""
@@ -268,7 +274,7 @@ class RunnerTests(unittest.TestCase):
                     self.assertNotIn(text, log)
                 values = dict(line.split("=", 1) for line in log.splitlines())
                 if values["timeout"] != "0":
-                    self.assertIn(values["backend"], {"stopwatch"} if WINDOWS else {"gnu", "busybox", "perl"})
+                    self.assertIn(values["backend"], {"stopwatch"} if WINDOWS else {"gnu", "uutils", "busybox", "perl"})
                     if os.environ.get("TEST_BACKEND"):
                         self.assertEqual(values["backend"], os.environ["TEST_BACKEND"])
                 codes.add(values["exit_code"])

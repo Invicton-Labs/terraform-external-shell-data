@@ -11,7 +11,7 @@ This module provides a wrapper for running shell scripts as data sources (re-run
 - Optional Terraform failure when an error in the given command occurs
 - Optional timeouts for commands
 
-Requires Terraform **1.5.0+**, `hashicorp/external`, and either Windows PowerShell 5.1 or a POSIX shell with `cat`, `uname` and `base64`.
+Requires Terraform **1.8.0+**, `hashicorp/external`, and either Windows PowerShell 5.1 or a POSIX shell with `cat`, `uname` and `base64`.
 
 For a similar module that **runs as a resource** (only re-runs the command on resource re-create or on a change in a trigger), see [this module](https://registry.terraform.io/modules/Invicton-Labs/shell-resource/external/latest) on the Terraform Registry.
 
@@ -24,7 +24,7 @@ For a similar module that **runs as a resource** (only re-runs the command on re
 
 ## Deadlines and failures
 
-Set `timeout` to a positive whole number of seconds. Zero and `null` disable it. On Unix a deadline needs GNU `timeout`, BusyBox `timeout` with `setsid`, or Perl (macOS fallback). Windows uses an elapsed-time budget. Descendant termination is best effort, especially for detached processes and processes spawned during Windows cleanup.
+Set `timeout` to a positive whole number of seconds. Zero and `null` disable it. On Unix a deadline needs GNU or uutils `timeout`, BusyBox `timeout` with `setsid`, or Perl (macOS fallback). Run `timeout --version` to distinguish GNU from uutils. Debug logs report `backend=gnu` or `backend=uutils` respectively. Windows uses an elapsed-time budget. Descendant termination is best effort, especially for detached processes and processes spawned during Windows cleanup.
 
 Terraform postconditions implement `fail_on_timeout` and `fail_on_nonzero_exit_code` (default true) and `fail_on_stderr` (default false). With `fail_on_timeout = false`, a timeout returns `timed_out = true`, `exit_code = null` and the available partial streams.
 

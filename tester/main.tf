@@ -96,18 +96,16 @@ locals {
       [
         contains(local.tests_fields[name], "expected_stdout_sensitive") ? (
           config.expected_stdout_sensitive ? (
-            # Older Terraform releases predate issensitive. On those releases,
-            # nonsensitive succeeds only when its argument carries a mark.
-            !try(issensitive(module.tests[name].stdout), can(nonsensitive(module.tests[name].stdout))) ? ["Incorrect sensitivity for stdout: expected a sensitive value, but received a non-sensitive value."] : []
+            !issensitive(module.tests[name].stdout) ? ["Incorrect sensitivity for stdout: expected a sensitive value, but received a non-sensitive value."] : []
             ) : (
-            try(issensitive(module.tests[name].stdout), can(nonsensitive(module.tests[name].stdout))) ? ["Incorrect sensitivity for stdout: expected a non-sensitive value, but received a sensitive value."] : []
+            issensitive(module.tests[name].stdout) ? ["Incorrect sensitivity for stdout: expected a non-sensitive value, but received a sensitive value."] : []
           )
         ) : [],
         contains(local.tests_fields[name], "expected_stderr_sensitive") ? (
           config.expected_stderr_sensitive ? (
-            !try(issensitive(module.tests[name].stderr), can(nonsensitive(module.tests[name].stderr))) ? ["Incorrect sensitivity for stderr: expected a sensitive value, but received a non-sensitive value."] : []
+            !issensitive(module.tests[name].stderr) ? ["Incorrect sensitivity for stderr: expected a sensitive value, but received a non-sensitive value."] : []
             ) : (
-            try(issensitive(module.tests[name].stderr), can(nonsensitive(module.tests[name].stderr))) ? ["Incorrect sensitivity for stderr: expected a non-sensitive value, but received a sensitive value."] : []
+            issensitive(module.tests[name].stderr) ? ["Incorrect sensitivity for stderr: expected a non-sensitive value, but received a sensitive value."] : []
           )
         ) : [],
       ],

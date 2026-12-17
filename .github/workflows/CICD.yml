@@ -9,9 +9,9 @@ jobs:
     steps:
       - name: Generate Matrix
         id: matrix
-        uses: Invicton-Labs/terraform-module-testing/matrix@v0.1.0
+        uses: Invicton-Labs/terraform-module-testing/matrix@v0.4.0
         with:
-          minimum_tf_version: '1.5.0'
+          minimum_tf_version: '1.8.0'
 
       - name: Output Matrix
         run: |
@@ -29,29 +29,31 @@ jobs:
 
       - name: Initialize
         id: init-pass
-        uses: Invicton-Labs/terraform-module-testing/initialize@v0.1.0
+        uses: Invicton-Labs/terraform-module-testing/initialize@v0.4.0
         with:
           tf_path: tester
 
-      # Do an apply for each shell we want to test, if it's a specific shell
+      # Only native Ubuntu guarantees both shells. Pass the interpreter directly
+      # to Terraform because apply-destroy@v0.4.0 does not forward tf_args.
       - name: Test (bash)
-        if: matrix.shells == 'true'
-        uses: Invicton-Labs/terraform-module-testing/apply-destroy@v0.1.0
+        if: matrix.runs-on == 'ubuntu-latest' && matrix.container == ''
+        uses: Invicton-Labs/terraform-module-testing/apply-destroy@v0.4.0
+        env:
+          TF_VAR_unix_interpreter: /bin/bash
         with:
           tf_path: tester
-          tf_args: -var="unix_interpreter=/bin/bash"
 
       - name: Test (dash)
-        if: matrix.shells == 'true'
-        uses: Invicton-Labs/terraform-module-testing/apply-destroy@v0.1.0
+        if: matrix.runs-on == 'ubuntu-latest' && matrix.container == ''
+        uses: Invicton-Labs/terraform-module-testing/apply-destroy@v0.4.0
+        env:
+          TF_VAR_unix_interpreter: /bin/dash
         with:
           tf_path: tester
-          tf_args: -var="unix_interpreter=/bin/dash"
 
-      # Run the Terraform test without specifying a shell
       - name: Test (Default Shell)
-        if: matrix.shells != 'true'
-        uses: Invicton-Labs/terraform-module-testing/apply-destroy@v0.1.0
+        if: matrix.runs-on != 'ubuntu-latest' || matrix.container != ''
+        uses: Invicton-Labs/terraform-module-testing/apply-destroy@v0.4.0
         with:
           tf_path: tester
           
@@ -79,8 +81,13 @@ jobs:
             version: latest
             interpreter: /bin/ash
           - os: ubuntu-latest
-            version: 1.5.0
+            version: 1.8.0
             interpreter: /bin/sh
+          # Keep real GNU coverage even when ubuntu-latest ships uutils.
+          - os: ubuntu-24.04
+            version: latest
+            interpreter: /bin/bash
+            backend: gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -92,6 +99,24 @@ jobs:
       - run: terraform -chdir=tester init -backend=false
       - run: terraform -chdir=tester validate
       - run: terraform -chdir=tester plan -input=false
+      - name: Identify native Ubuntu timeout
+        if: runner.os == 'Linux' && matrix.interpreter != '/bin/ash'
+        id: timeout
+        env:
+          REQUIRED_BACKEND: ${{ matrix.backend }}
+        run: |
+          version=$(timeout --version)
+          echo "$version"
+          case "$version" in
+            *"GNU coreutils"*) backend=gnu ;;
+            *"uutils coreutils"*) backend=uutils ;;
+            *) echo "::error::Unrecognized Ubuntu timeout implementation"; exit 1 ;;
+          esac
+          if [[ -n "$REQUIRED_BACKEND" && "$backend" != "$REQUIRED_BACKEND" ]]; then
+            echo "::error::Expected $REQUIRED_BACKEND timeout, found $backend"
+            exit 1
+          fi
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
       - name: Native runner and policy tests
         if: matrix.interpreter != '/bin/ash'
         env:
@@ -99,10 +124,10 @@ jobs:
           # Force the Perl fallback on macOS even if coreutils is installed.
           # The integration suite checks the actual backend in the debug log.
           TEST_SHELL: ${{ matrix.interpreter }}
-          TEST_BACKEND: ${{ matrix.backend || (runner.os == 'Linux' && 'gnu' || '') }}
+          TEST_BACKEND: ${{ matrix.backend || steps.timeout.outputs.backend }}
         run: python3 tester/integration.py
       # Use Alpine's userland for both ash and timeout; invoking ash alone on
-      # the Ubuntu host would still find GNU timeout on PATH.
+      # the Ubuntu host would still find the host's timeout on PATH.
       - name: BusyBox ash and timeout
         if: matrix.interpreter == '/bin/ash'
         run: |
